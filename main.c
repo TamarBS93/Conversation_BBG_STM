@@ -17,6 +17,10 @@
 #define PING_INTERVAL 5       // seconds between heartbeat pings
 #define CONNECTION_TIMEOUT 10 // seconds without a pong before declaring connection
 
+#define PING_MSG "__HEARTBEAT_PING__"
+#define PONG_MSG "__HEARTBEAT_PONG__"
+#define BBG_NOT_RECEIVING_MSG "__BBG_NOT_RECEIVING__"
+
 /**
  * @brief Appends a single timestamped line to the conversation log file.
  *
@@ -177,7 +181,7 @@ int main(void)
         // Send a heartbeat ping if it's time
         if (now - last_ping_sent >= PING_INTERVAL)
         {
-            write(uart_fd, "PING\r\n", 6);
+            write(uart_fd, PING_MSG "\r\n", strlen(PING_MSG "\r\n"));
             last_ping_sent = now;
         }
 
@@ -190,7 +194,7 @@ int main(void)
 
             // Tell the STM32 directly - it may still be receiving fine, but its own
             // replies (including PONG) clearly aren't reaching us.
-            write(uart_fd, "BBG_NOT_RECEIVING\r\n", 19);
+            write(uart_fd, BBG_NOT_RECEIVING_MSG "\r\n", strlen(BBG_NOT_RECEIVING_MSG "\r\n"));
         }
 
         // Incoming from STM32
@@ -215,7 +219,7 @@ int main(void)
                 {
                     uart_buffer[uart_index] = '\0';
 
-                    if (strcmp(uart_buffer, "PONG") == 0)
+                    if (strcmp(uart_buffer, PONG_MSG) == 0)
                     {
                         last_pong_received = now;
                         if (!connection_alive)
