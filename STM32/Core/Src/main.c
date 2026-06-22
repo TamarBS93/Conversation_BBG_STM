@@ -62,13 +62,21 @@ void SystemClock_Config(void);
 #define RX_BUFFER_SIZE 128
 #define BBG_CONNECTION_TIMEOUT_MS 10000  // matches the BBG's 10-second timeout
 
+// Reserved heartbeat/control strings. These use a deliberately unusual
+// format (double underscores, all caps) so a real human-typed chat
+// message could never accidentally collide with them, unlike the
+// original plain "PING"/"PONG" words.
+#define PING_MSG "__HEARTBEAT_PING__"
+#define PONG_MSG "__HEARTBEAT_PONG__"
+#define BBG_NOT_RECEIVING_MSG "__BBG_NOT_RECEIVING__"
+
 volatile uint32_t lastPingTick = 0;
 volatile uint8_t bbgConnectionAlive = 1;
 
 /* rx from terminal */
 uint8_t rxBuffer[RX_BUFFER_SIZE];
 uint8_t rxIndex = 0;
-uint8_t rxByte; // holds each incoming byte
+uint8_t rxByte;
 
 /* rx from BBG */
 uint8_t rxBufferBBG[RX_BUFFER_SIZE];
@@ -110,13 +118,20 @@ int main(void)
   MX_USB_OTG_FS_PCD_Init();
   MX_UART5_Init();
   /* USER CODE BEGIN 2 */
-	printf("lets talk with BBG\r\n");
+  printf("lets talk with BBG\r\n");
 
-	setvbuf(stdout, NULL, _IONBF, 0);
-	HAL_UART_Receive_IT(&huart3, &rxByte, 1);
-	HAL_UART_Receive_IT(&huart5, &rxByteBBG, 1);
+  setvbuf(stdout, NULL, _IONBF, 0);
 
-	lastPingTick = HAL_GetTick(); // grace period starts now, before the first real ping arrives
+  if (HAL_UART_Receive_IT(&huart3, &rxByte, 1) != HAL_OK)
+  {
+      Error_Handler();
+  }
+  if (HAL_UART_Receive_IT(&huart5, &rxByteBBG, 1) != HAL_OK)
+  {
+      Error_Handler();
+  }
+
+  lastPingTick = HAL_GetTick();
 
   /* USER CODE END 2 */
 
@@ -185,46 +200,90 @@ void SystemClock_Config(void)
 }
 
 /* USER CODE BEGIN 4 */
+/**
+ * @brief Redirects standard output (printf) to USART3.
+ *
+ * This is the low-level character-output function the C library's printf()
+ * calls internally for every character. Transmits one byte over USART3
+ * (the PC terminal connection) and returns it on success.
+ *
+ * Note: deliberately does NOT call printf() on failure, since printf()
+ * itself calls this function - that would risk infinite recursion.
+ * Instead it follows the standard putchar/fputc convention of returning
+ * EOF (-1) on failure.
+ *
+ * @param ch Character to transmit.
+ * @return The transmitted character on success, or EOF (-1) on failure.
+ */
 int __io_putchar(int ch)
 {
-    HAL_UART_Transmit(&huart3, (uint8_t*)&ch, 1, HAL_MAX_DELAY);
+    if (HAL_UART_Transmit(&huart3, (uint8_t*)&ch, 1, HAL_MAX_DELAY) != HAL_OK)
+    {
+        return -1;
+    }
     return ch;
 }
 
+/**
+ * @brief UART receive-complete interrupt callback.
+ *
+ * Called by the HAL whenever a single byte finishes receiving on a UART
+ * configured for interrupt-driven reception. Handles two UARTs:
+ *
+ *  - USART3: characters typed on the PC terminal. Accumulates them into
+ *    rxBuffer, supports Backspace editing, echoes each character back,
+ *    and forwards the completed line to the BBG over UART5 on Enter.
+ *
+ *  - UART5: bytes arriving from the BBG. Accumulates them into
+ *    rxBufferBBG, and once a line is complete, checks whether it's a
+ *    heartbeat PING (replies with PONG, resets the timeout), a
+ *    "BBG isn't receiving me" alert, or a regular chat message.
+ *
+ * Both branches re-arm HAL_UART_Receive_IT() before returning, since
+ * each interrupt only delivers a single byte.
+ *
+ * @param huart Pointer to the UART handle that triggered the interrupt.
+ */
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
-    if (huart->Instance == USART3) // your PC terminal UART
+    if (huart->Instance == USART3)
     {
-
         if (rxByte == '\r' || rxByte == '\n')
         {
-            rxBuffer[rxIndex] = '\0'; // terminate the string
+            rxBuffer[rxIndex] = '\0';
 
-            // forward the completed message to the BBG
-            HAL_UART_Transmit(&huart5, rxBuffer, rxIndex, HAL_MAX_DELAY);
-            HAL_UART_Transmit(&huart5, (uint8_t*)"\r\n", 2, HAL_MAX_DELAY);
+            if (HAL_UART_Transmit(&huart5, rxBuffer, rxIndex, HAL_MAX_DELAY) != HAL_OK)
+            {
+                printf("WARNING: failed to send message to BBG.\r\n");
+            }
+            if (HAL_UART_Transmit(&huart5, (uint8_t*)"\r\n", 2, HAL_MAX_DELAY) != HAL_OK)
+            {
+                printf("WARNING: failed to send line ending to BBG.\r\n");
+            }
 
-            printf("\r\n"); // move to a new line on the terminal
-            rxIndex = 0;    // reset for the next message
+            printf("\r\n");
+            rxIndex = 0;
         }
-        else if (rxByte == '\b' || rxByte == 127) // Backspace
+        else if (rxByte == '\b' || rxByte == 127)
         {
             if (rxIndex > 0)
             {
                 rxIndex--;
-                printf("\b \b"); // erase the last character visually
+                printf("\b \b");
             }
-            // if rxIndex is already 0, there's nothing to delete - ignore it
         }
         else if (rxIndex < RX_BUFFER_SIZE - 1)
         {
             rxBuffer[rxIndex++] = rxByte;
-            printf("%c", rxByte); // echo the typed character back so you can see it
+            printf("%c", rxByte);
         }
 
-        HAL_UART_Receive_IT(&huart3, &rxByte, 1); // re-arm for the next byte
+        if (HAL_UART_Receive_IT(&huart3, &rxByte, 1) != HAL_OK)
+        {
+            printf("WARNING: failed to re-arm USART3 receive.\r\n");
+        }
     }
-    else if (huart->Instance == UART5) // message arriving from the BBG
+    else if (huart->Instance == UART5)
     {
         if (rxByteBBG == '\r' || rxByteBBG == '\n')
         {
@@ -232,9 +291,13 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
             {
                 rxBufferBBG[rxIndexBBG] = '\0';
 
-                if (strcmp((char*)rxBufferBBG, "PING") == 0)
+                if (strcmp((char*)rxBufferBBG, PING_MSG) == 0)
                 {
-                    HAL_UART_Transmit(&huart5, (uint8_t*)"PONG\r\n", 6, HAL_MAX_DELAY);
+                    if (HAL_UART_Transmit(&huart5, (uint8_t*)PONG_MSG "\r\n",
+                                           strlen(PONG_MSG "\r\n"), HAL_MAX_DELAY) != HAL_OK)
+                    {
+                        printf("WARNING: failed to send heartbeat reply to BBG.\r\n");
+                    }
 
                     lastPingTick = HAL_GetTick();
 
@@ -244,7 +307,7 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
                         printf("Connection to BBG restored.\r\n");
                     }
                 }
-                else if (strcmp((char*)rxBufferBBG, "BBG_NOT_RECEIVING") == 0)
+                else if (strcmp((char*)rxBufferBBG, BBG_NOT_RECEIVING_MSG) == 0)
                 {
                     printf("WARNING: BBG reports it isn't receiving my replies - check my TX wire.\r\n");
                 }
@@ -256,12 +319,15 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
                 rxIndexBBG = 0;
             }
         }
-        else if (rxIndexBBG < RX_BUFFER_SIZE - 1)   // <-- unchanged
+        else if (rxIndexBBG < RX_BUFFER_SIZE - 1)
         {
             rxBufferBBG[rxIndexBBG++] = rxByteBBG;
         }
 
-        HAL_UART_Receive_IT(&huart5, &rxByteBBG, 1);  // <-- unchanged, still re-arms the interrupt
+        if (HAL_UART_Receive_IT(&huart5, &rxByteBBG, 1) != HAL_OK)
+        {
+            printf("WARNING: failed to re-arm UART5 receive.\r\n");
+        }
     }
 }
 /* USER CODE END 4 */
