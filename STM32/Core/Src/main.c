@@ -83,6 +83,64 @@ uint8_t rxBufferBBG[RX_BUFFER_SIZE];
 uint8_t rxIndexBBG = 0;
 uint8_t rxByteBBG;
 
+/*
+ * Ring buffers used to hand raw bytes from the ISR to the main loop.
+ *
+ * The ISR (HAL_UART_RxCpltCallback) is only allowed to do fixed-time,
+ * non-blocking work: push one byte, re-arm the interrupt, return. All the
+ * "real" processing - line assembly, backspace handling, echoing, printf,
+ * blocking HAL_UART_Transmit calls, heartbeat logic - happens later, in the
+ * main while(1) loop, by draining these buffers.
+ *
+ * Size must be a power of two so index wraparound can use a bitmask instead
+ * of a modulo.
+ */
+#define RING_BUF_SIZE 64u
+
+typedef struct {
+    volatile uint8_t data[RING_BUF_SIZE];
+    volatile uint16_t head; /* next write index - only the ISR touches this */
+    volatile uint16_t tail; /* next read index  - only the main loop touches this */
+} ring_buffer_t;
+
+static ring_buffer_t rxRing3 = {0};  /* bytes from USART3 (PC terminal) */
+static ring_buffer_t rxRing5 = {0};  /* bytes from UART5 (BBG) */
+
+/**
+ * @brief Pushes one byte into a ring buffer. Called from ISR context.
+ *
+ * Fixed-time, non-blocking: if the buffer is full the byte is simply
+ * dropped rather than overwriting unread data or blocking.
+ */
+static void ring_buffer_push(ring_buffer_t *rb, uint8_t byte)
+{
+    uint16_t next_head = (uint16_t)((rb->head + 1u) & (RING_BUF_SIZE - 1u));
+    if (next_head == rb->tail)
+    {
+        return; /* full - drop the byte, don't block, don't grow anything */
+    }
+    rb->data[rb->head] = byte;
+    rb->head = next_head;
+}
+
+/**
+ * @brief Pops one byte from a ring buffer. Called from main-loop context.
+ * @return 1 if a byte was popped into *out, 0 if the buffer was empty.
+ */
+static int ring_buffer_pop(ring_buffer_t *rb, uint8_t *out)
+{
+    if (rb->tail == rb->head)
+    {
+        return 0; /* empty */
+    }
+    *out = rb->data[rb->tail];
+    rb->tail = (uint16_t)((rb->tail + 1u) & (RING_BUF_SIZE - 1u));
+    return 1;
+}
+
+static void process_terminal_input(void);
+static void process_bbg_input(void);
+
 /* USER CODE END 0 */
 
 /**
@@ -140,12 +198,16 @@ int main(void)
   while (1)
   {
     /* USER CODE END WHILE */
+
+    /* USER CODE BEGIN 3 */
+	process_terminal_input();
+	process_bbg_input();
+
 	if (bbgConnectionAlive && (HAL_GetTick() - lastPingTick > BBG_CONNECTION_TIMEOUT_MS))
 	{
 		bbgConnectionAlive = 0;
 		printf("WARNING: lost connection to BBG (no ping received).\r\n");
 	}
-    /* USER CODE BEGIN 3 */
   }
   /* USER CODE END 3 */
 }
@@ -227,20 +289,16 @@ int __io_putchar(int ch)
 /**
  * @brief UART receive-complete interrupt callback.
  *
- * Called by the HAL whenever a single byte finishes receiving on a UART
- * configured for interrupt-driven reception. Handles two UARTs:
+ * This is an ISR context: it must finish fast, in fixed/deterministic time,
+ * and must never block, allocate, do I/O (printf, blocking transmit), or
+ * call anything that isn't ISR-safe. So it does the absolute minimum:
+ * push the one byte that just arrived into the matching ring buffer, then
+ * re-arm HAL_UART_Receive_IT() so the next byte can be received.
  *
- *  - USART3: characters typed on the PC terminal. Accumulates them into
- *    rxBuffer, supports Backspace editing, echoes each character back,
- *    and forwards the completed line to the BBG over UART5 on Enter.
- *
- *  - UART5: bytes arriving from the BBG. Accumulates them into
- *    rxBufferBBG, and once a line is complete, checks whether it's a
- *    heartbeat PING (replies with PONG, resets the timeout), a
- *    "BBG isn't receiving me" alert, or a regular chat message.
- *
- * Both branches re-arm HAL_UART_Receive_IT() before returning, since
- * each interrupt only delivers a single byte.
+ * All the actual logic that used to live here - line assembly, backspace
+ * handling, echoing, printf, blocking HAL_UART_Transmit calls, heartbeat
+ * PING/PONG handling - has moved to process_terminal_input() and
+ * process_bbg_input(), which run from the main while(1) loop instead.
  *
  * @param huart Pointer to the UART handle that triggered the interrupt.
  */
@@ -248,7 +306,31 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
     if (huart->Instance == USART3)
     {
-        if (rxByte == '\r' || rxByte == '\n')
+        ring_buffer_push(&rxRing3, rxByte);
+        HAL_UART_Receive_IT(&huart3, &rxByte, 1);
+    }
+    else if (huart->Instance == UART5)
+    {
+        ring_buffer_push(&rxRing5, rxByteBBG);
+        HAL_UART_Receive_IT(&huart5, &rxByteBBG, 1);
+    }
+}
+
+/**
+ * @brief Drains bytes typed on the PC terminal (USART3) and processes them.
+ *
+ * Runs from the main loop, NOT from ISR context, so it's free to call
+ * printf() and blocking HAL_UART_Transmit() safely. Assembles a line,
+ * supports Backspace editing, echoes each character back to the terminal,
+ * and forwards the completed line to the BBG over UART5 on Enter.
+ */
+static void process_terminal_input(void)
+{
+    uint8_t byte;
+
+    while (ring_buffer_pop(&rxRing3, &byte))
+    {
+        if (byte == '\r' || byte == '\n')
         {
             rxBuffer[rxIndex] = '\0';
 
@@ -264,7 +346,7 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
             printf("\r\n");
             rxIndex = 0;
         }
-        else if (rxByte == '\b' || rxByte == 127)
+        else if (byte == '\b' || byte == 127)
         {
             if (rxIndex > 0)
             {
@@ -274,18 +356,27 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
         }
         else if (rxIndex < RX_BUFFER_SIZE - 1)
         {
-            rxBuffer[rxIndex++] = rxByte;
-            printf("%c", rxByte);
-        }
-
-        if (HAL_UART_Receive_IT(&huart3, &rxByte, 1) != HAL_OK)
-        {
-            printf("WARNING: failed to re-arm USART3 receive.\r\n");
+            rxBuffer[rxIndex++] = byte;
+            printf("%c", byte);
         }
     }
-    else if (huart->Instance == UART5)
+}
+
+/**
+ * @brief Drains bytes arriving from the BBG (UART5) and processes them.
+ *
+ * Runs from the main loop, NOT from ISR context. Assembles a line, and
+ * once complete, checks whether it's a heartbeat PING (replies with PONG,
+ * resets the timeout), a "BBG isn't receiving me" alert, or a regular
+ * chat message to print.
+ */
+static void process_bbg_input(void)
+{
+    uint8_t byte;
+
+    while (ring_buffer_pop(&rxRing5, &byte))
     {
-        if (rxByteBBG == '\r' || rxByteBBG == '\n')
+        if (byte == '\r' || byte == '\n')
         {
             if (rxIndexBBG > 0)
             {
@@ -321,12 +412,7 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
         }
         else if (rxIndexBBG < RX_BUFFER_SIZE - 1)
         {
-            rxBufferBBG[rxIndexBBG++] = rxByteBBG;
-        }
-
-        if (HAL_UART_Receive_IT(&huart5, &rxByteBBG, 1) != HAL_OK)
-        {
-            printf("WARNING: failed to re-arm UART5 receive.\r\n");
+            rxBufferBBG[rxIndexBBG++] = byte;
         }
     }
 }
