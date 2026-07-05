@@ -5,7 +5,7 @@
 #include <termios.h>
 #include <unistd.h>
 #include <time.h>
-#include <sys/select.h>
+#include <sys/epoll.h>
 #include <sys/time.h>
 #include <signal.h>
 #include <errno.h>
@@ -106,23 +106,38 @@ int setup_uart(const char *device)
     return uart_fd;
 }
 
+/*
+ * Set by the signal handler, checked by the main loop. sig_atomic_t is the
+ * only type the standard guarantees is safe to read/write from a signal
+ * handler without risking a torn/inconsistent value; "volatile" stops the
+ * compiler from caching it in a register and missing updates made by a
+ * signal that can arrive between any two instructions.
+ */
+static volatile sig_atomic_t g_terminate_requested = 0;
+
 /**
  * @brief Signal handler for graceful termination.
- * @param sig Signal number received.
+ *
+ * A signal handler is an asynchronous context, same rules as an ISR: it
+ * must finish fast and in fixed time, and must never call things like
+ * printf() (not async-signal-safe, may allocate, may block on stdio
+ * locking). So all it does is raise a flag. The actual shutdown work
+ * (closing the fd, printing/logging a goodbye message) happens later, in
+ * the main loop, once it notices the flag is set.
+ *
+ * @param sig Signal number received (unused - both SIGINT and SIGTERM are
+ *            treated the same way: request a graceful shutdown).
  */
 void handle_signals(int sig) {
-    if (sig == SIGINT) {
-        printf("Termination requested via SIGINT (Ctrl+C).\n");
-    } else if (sig == SIGTERM) {
-        printf("Termination requested via SIGTERM (systemctl stop).\n");
-    }
+    (void)sig;
+    g_terminate_requested = 1;
 }
 
 /**
  * @brief Entry point.
  *
  * Sets up UART4, then relays messages between the BBG's own terminal
- * (stdin/stdout) and the STM32 over UART4 using select() to watch both
+ * (stdin/stdout) and the STM32 over UART4 using epoll() to watch both
  * at once. Every complete message in both directions is logged to
  * LOG_FILE with a timestamp. 
  *  the program exits cleanly on SIGINT/SIGTERM.
@@ -147,32 +162,56 @@ int main(void)
     int uart_index = 0;
     char byte;
 
-    fd_set read_fds;
+    // epoll setup: watch both the STM32 UART and our own stdin for input.
+    int epoll_fd = epoll_create1(0);
+    if (epoll_fd < 0)
+    {
+        perror("epoll_create1 failed");
+        close(uart_fd);
+        exit(1);
+    }
+
+    struct epoll_event ev;
+    ev.events = EPOLLIN;
+
+    ev.data.fd = uart_fd;
+    if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, uart_fd, &ev) < 0)
+    {
+        perror("epoll_ctl failed (uart_fd)");
+        close(epoll_fd);
+        close(uart_fd);
+        exit(1);
+    }
+
+    ev.data.fd = STDIN_FILENO;
+    if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, STDIN_FILENO, &ev) < 0)
+    {
+        perror("epoll_ctl failed (stdin)");
+        close(epoll_fd);
+        close(uart_fd);
+        exit(1);
+    }
+
+    #define MAX_EVENTS 2
+    struct epoll_event events[MAX_EVENTS];
 
     time_t last_ping_sent = 0;              // force an immediate first ping
     time_t last_pong_received = time(NULL); // grace period starts at program launch
     int connection_alive = 1;
 
-    while (1)
+    // The main loop is normal program flow (not signal-handler context), so
+    // this is where we're allowed to check the flag the signal handler set
+    // and do the actual graceful-shutdown work: logging, printing, closing fds.
+    while (!g_terminate_requested)
     {
-        FD_ZERO(&read_fds);
-        FD_SET(STDIN_FILENO, &read_fds);
-        FD_SET(uart_fd, &read_fds);
-
-        int max_fd = (uart_fd > STDIN_FILENO) ? uart_fd : STDIN_FILENO;
-
-        struct timeval timeout;
-        timeout.tv_sec = 1; // check timers every second even with no traffic
-        timeout.tv_usec = 0;
-
-        int activity = select(max_fd + 1, &read_fds, NULL, NULL, &timeout);
-        if (activity < 0)
+        int n_events = epoll_wait(epoll_fd, events, MAX_EVENTS, 1000); // check timers every second even with no traffic
+        if (n_events < 0)
         {
             if (errno == EINTR)
             {
-                break;
+                continue; // interrupted by a signal - loop condition re-checks g_terminate_requested
             }
-            perror("select error");
+            perror("epoll_wait error");
             break;
         }
 
@@ -197,84 +236,92 @@ int main(void)
             write(uart_fd, BBG_NOT_RECEIVING_MSG "\r\n", strlen(BBG_NOT_RECEIVING_MSG "\r\n"));
         }
 
-        // Incoming from STM32
-        if (FD_ISSET(uart_fd, &read_fds))   
+        for (int i = 0; i < n_events; i++)
         {
-            int n = read(uart_fd, &byte, 1);
-            if (n < 0)
+            // Incoming from STM32
+            if (events[i].data.fd == uart_fd)
             {
-                if (errno == EINTR) continue;
-                perror("UART read error - check the connection to the STM32");
-                break;
-            }
-            else if (n == 0)
-            {
-                fprintf(stderr, "UART read returned 0 bytes - check the STM32 connection.\n");
-                continue;
-            }
-
-            if (byte == '\r' || byte == '\n')
-            {
-                if (uart_index > 0)
+                int n = read(uart_fd, &byte, 1);
+                if (n < 0)
                 {
-                    uart_buffer[uart_index] = '\0';
+                    if (errno == EINTR) continue;
+                    perror("UART read error - check the connection to the STM32");
+                    goto shutdown;
+                }
+                else if (n == 0)
+                {
+                    fprintf(stderr, "UART read returned 0 bytes - check the STM32 connection.\n");
+                    continue;
+                }
 
-                    if (strcmp(uart_buffer, PONG_MSG) == 0)
+                if (byte == '\r' || byte == '\n')
+                {
+                    if (uart_index > 0)
                     {
-                        last_pong_received = now;
-                        if (!connection_alive)
+                        uart_buffer[uart_index] = '\0';
+
+                        if (strcmp(uart_buffer, PONG_MSG) == 0)
                         {
-                            connection_alive = 1;
-                            printf("Connection to STM32 restored.\n");
-                            log_message("system message", "connection to STM32 restored");
+                            last_pong_received = now;
+                            if (!connection_alive)
+                            {
+                                connection_alive = 1;
+                                printf("Connection to STM32 restored.\n");
+                                log_message("system message", "connection to STM32 restored");
+                            }
                         }
-                    }
-                    else
-                    {
-                        printf("[STM32]: %s\n", uart_buffer);
-                        log_message("STM32", uart_buffer);
-                    }
+                        else
+                        {
+                            printf("[STM32]: %s\n", uart_buffer);
+                            log_message("STM32", uart_buffer);
+                        }
 
-                    uart_index = 0;
+                        uart_index = 0;
+                    }
+                }
+                else if (uart_index < BUF_SIZE - 1)
+                {
+                    uart_buffer[uart_index++] = byte;
                 }
             }
-            else if (uart_index < BUF_SIZE - 1)
+            // Typed on the BBG's own terminal
+            else if (events[i].data.fd == STDIN_FILENO)
             {
-                uart_buffer[uart_index++] = byte;
-            }
-        }
-
-        // Typed on the BBG's own terminal
-        if (FD_ISSET(STDIN_FILENO, &read_fds))
-        {
-            char line[BUF_SIZE];
-            if (fgets(line, sizeof(line), stdin) != NULL)
-            {
-                line[strcspn(line, "\r\n")] = '\0';
-
-                if (strlen(line) > 0)
+                char line[BUF_SIZE];
+                if (fgets(line, sizeof(line), stdin) != NULL)
                 {
-                    char out_line[BUF_SIZE + 2];
-                    snprintf(out_line, sizeof(out_line), "%s\r\n", line);
+                    line[strcspn(line, "\r\n")] = '\0';
 
-                    ssize_t bytes_written = write(uart_fd, out_line, strlen(out_line));
-                    if (bytes_written < 0)
+                    if (strlen(line) > 0)
                     {
-                        perror("UART write error - failed to send message to STM32");
-                    }
-                    else if ((size_t)bytes_written != strlen(out_line))
-                    {
-                        fprintf(stderr, "Warning: only sent %zd of %zu bytes to STM32.\n",
-                                bytes_written, strlen(out_line));
-                    }
+                        char out_line[BUF_SIZE + 2];
+                        snprintf(out_line, sizeof(out_line), "%s\r\n", line);
 
-                    log_message("BBG", line);
+                        ssize_t bytes_written = write(uart_fd, out_line, strlen(out_line));
+                        if (bytes_written < 0)
+                        {
+                            perror("UART write error - failed to send message to STM32");
+                        }
+                        else if ((size_t)bytes_written != strlen(out_line))
+                        {
+                            fprintf(stderr, "Warning: only sent %zd of %zu bytes to STM32.\n",
+                                    bytes_written, strlen(out_line));
+                        }
+
+                        log_message("BBG", line);
+                    }
                 }
             }
         }
     }
 
+shutdown:
+    // Graceful shutdown lives here, in normal program flow - not in the
+    // signal handler. By the time we get here we know a shutdown was
+    // requested (Ctrl+C / systemctl stop) or a fatal error occurred.
+    printf("Shutting down.\n");
     log_message("end of conversation, goodbye!", "\n");
+    close(epoll_fd);
     close(uart_fd);
     return 0;
 }
