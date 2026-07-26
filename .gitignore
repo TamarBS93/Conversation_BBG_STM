@@ -1,0 +1,10 @@
+# STM32CubeIDE build output - regenerated on every build
+STM32/Debug/
+STM32/Release/
+
+# CubeMX regeneration backups - not needed in version control
+STM32/Core/Src/Backup/
+STM32/Core/Inc/Backup/
+
+# IDE metadata that's local-machine-specific
+STM32/.metadata/
