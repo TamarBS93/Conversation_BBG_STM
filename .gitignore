@@ -1,0 +1,9 @@
+# Compiled binary - build from main.c instead of committing the executable
+uart_conv
+
+# Runtime output - regenerated on every run, not source
+conversation_log.txt
+
+# Common C build leftovers
+*.o
+*.out
