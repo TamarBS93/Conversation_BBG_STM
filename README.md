@@ -58,7 +58,7 @@ git checkout bbg
 2. Reboot, then confirm `/dev/ttyS4` exists.
 3. Build the program:
    ```
-   gcc uart_conv.c -o uart_conv
+   gcc main.c -o uart_conv
    ```
 4. Run it:
    ```
